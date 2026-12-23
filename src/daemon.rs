@@ -2290,10 +2290,11 @@ impl Daemon {
         track_silence: bool,
     ) -> std::result::Result<Box<dyn AudioCapture>, ()> {
         // A `record cancel` issued while idle leaves its trigger file behind,
-        // and the idle-time sweep that was meant to consume it never runs:
-        // its 500ms timer sits in a select! loop whose unconditional 100ms
-        // poll arm recreates every timer each iteration, so the 500ms sleep
-        // restarts forever. A stale trigger then kills this recording (and
+        // and the idle-time sweep that was meant to consume it never ran:
+        // its 500ms timer sat in a select! loop whose unconditional 100ms
+        // poll arm recreated every timer each iteration, so the 500ms sleep
+        // restarted forever (the sweep is gone now). A stale trigger then
+        // kills this recording (and
         // each one after it) ~100-400ms in. Consume it here, at the single
         // point every recording path passes through, so a cancel can only
         // ever apply to a recording that was live, or already requested,
@@ -8109,9 +8110,10 @@ impl Daemon {
         }
 
         // Persistent poll timers for the recording and transcribing arms. A
-        // `sleep()` arm is rebuilt every loop iteration, so it competes with
-        // the unconditional 100ms poll below: both are due on the same tick,
-        // select! picks one at random, and the loser starts over. That turned
+        // `sleep()` arm is rebuilt every loop iteration, so it competed with
+        // the unconditional 100ms trigger poll that used to run below: both
+        // were due on the same tick, select! picked one at random, and the
+        // loser started over. That turned
         // the cancel check into a coin flip every 100ms (observed 0.1-0.5s
         // before a `record cancel` took effect). An Interval keeps its
         // deadline across iterations, so a missed tick fires on the next one.
@@ -8123,6 +8125,29 @@ impl Daemon {
         let mut cap_warned = false;
         let mut transcribing_poll = tokio::time::interval(Duration::from_millis(100));
         transcribing_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // File triggers from the CLI (`meeting start`, `meeting stop`, sound
+        // check, ...) wake the loop when they land in the runtime dir. They
+        // used to be polled every 100ms, which woke an idle daemon ten times
+        // a second.
+        let mut triggers = crate::trigger_watch::TriggerWatch::new(&Config::runtime_dir());
+        // A dictation setup flipped in the config file is taken at the top
+        // of the loop while idle (`refresh_setups_when_idle`), which relied
+        // on the 100ms poll to come round. Watch the file's directory (the
+        // real one, when the config is a symlink) so a change still wakes
+        // the loop.
+        let mut config_changes = self
+            .config_path
+            .as_deref()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .and_then(|path| path.parent().map(crate::trigger_watch::TriggerWatch::new));
+        // A running sound check samples its capture and watches its deadline
+        // on this tick, the cadence it had on the old 100ms poll.
+        let mut soundcheck_poll = tokio::time::interval(Duration::from_millis(100));
+        soundcheck_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Idle housekeeping (#644), about once a minute as before.
+        let mut eviction_poll = tokio::time::interval(Duration::from_secs(60));
+        eviction_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         if let Some(plan) = self.meeting_resume.take() {
             self.resume_crashed_meeting(plan).await;
@@ -8969,66 +8994,63 @@ impl Daemon {
                     }
                 }
 
-                // Clean up stale cancel file when idle and evict idle models
-                _ = tokio::time::sleep(Duration::from_millis(500)), if matches!(state, State::Idle) => {
-                    // Silently consume any stale cancel request, unless it
-                    // may belong to a start signal that has not landed yet.
-                    if !Config::runtime_dir().join(START_REQUEST_FILE).exists() {
-                        let _ = check_cancel_requested();
+                // Evict idle models and end a run-out GPU quarantine, only
+                // while idle: unloading a model out from under a recording
+                // would be worse than holding it.
+                //
+                // There was also a 500ms idle arm here that consumed stale
+                // cancel triggers. It never ran: the unconditional 100ms poll
+                // that the trigger watch replaced restarted its sleep every
+                // iteration. Stale cancels are handled when the next capture
+                // starts (#606), so it went with the poll rather than start
+                // waking the daemon twice a second.
+                _ = eviction_poll.tick(), if matches!(state, State::Idle) => {
+                    if let Some(ref mut mm) = self.model_manager {
+                        mm.evict_idle_models();
                     }
-
+                    // A short GPU quarantine has run out: models loaded on
+                    // the CPU because of it load again on the GPU.
+                    if self.gpu_quarantined_at_start
+                        && crate::gpu_quarantine::verdict().allows_gpu()
+                    {
+                        self.gpu_quarantined_at_start = false;
+                        if let Some(ref mut mm) = self.model_manager {
+                            let dropped = mm.drop_loaded_models();
+                            tracing::info!(
+                                "GPU quarantine is over; {} model(s) reload on the GPU",
+                                dropped
+                            );
+                        }
+                    }
                 }
 
                 // === MEETING MODE HANDLERS ===
 
-                // Poll for meeting commands (file-based IPC), and carry the
-                // idle model eviction that used to live on the 500ms idle arm.
-                //
-                // That arm never ran: select! drops and recreates its
-                // un-completed timer futures each iteration, so this
-                // unconditional 100ms sleep restarted the 500ms sleep before
-                // it could fire. #606 fixed the cancel-trigger half of that
-                // starvation; eviction was the other half, and it meant a
-                // daemon that loaded a model on demand never released it
-                // (#644).
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    // Evict roughly every 60s, and only while idle — unloading
-                    // a model out from under a recording would be worse than
-                    // holding it.
-                    static EVICTION_COUNTER: std::sync::atomic::AtomicU32 =
-                        std::sync::atomic::AtomicU32::new(0);
-                    let count =
-                        EVICTION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if count.is_multiple_of(600) && matches!(state, State::Idle) {
-                        if let Some(ref mut mm) = self.model_manager {
-                            mm.evict_idle_models();
-                        }
-                        // A short GPU quarantine has run out: models loaded on
-                        // the CPU because of it load again on the GPU.
-                        if self.gpu_quarantined_at_start
-                            && crate::gpu_quarantine::verdict().allows_gpu()
-                        {
-                            self.gpu_quarantined_at_start = false;
-                            if let Some(ref mut mm) = self.model_manager {
-                                let dropped = mm.drop_loaded_models();
-                                tracing::info!(
-                                    "GPU quarantine is over; {} model(s) reload on the GPU",
-                                    dropped
-                                );
-                            }
-                        }
-                    }
-
+                // A meeting command (file-based IPC) may have landed.
+                _ = triggers.changed() => {
                     self.handle_meeting_triggers().await;
+                }
+
+                // The config file may have changed: the next pass of the
+                // loop takes it.
+                _ = async {
+                    match config_changes.as_mut() {
+                        Some(watch) => watch.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+
+                _ = soundcheck_poll.tick(), if self.meeting_soundcheck.is_some() => {
+                    self.tick_soundcheck().await;
                 }
 
                 // Process meeting audio chunks
                 _ = tokio::time::sleep(Duration::from_millis(50)), if self.meeting_active() => {
-                    // The 100ms polling branch is starved by this faster one
-                    // while a meeting records, so every meeting trigger is
-                    // handled here too. A start that went unread here used to
-                    // sit on disk and begin a second meeting the moment this
-                    // one stopped.
+                    // Every meeting trigger is also handled here, on each
+                    // chunk, as it was when this faster arm starved the old
+                    // 100ms trigger poll. A start that went unread here used
+                    // to sit on disk and begin a second meeting the moment
+                    // this one stopped.
                     if self.handle_meeting_triggers().await {
                         continue;
                     }
