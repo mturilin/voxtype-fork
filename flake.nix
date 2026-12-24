@@ -453,7 +453,7 @@
           cargoLock = commonCargoLock;
 
           nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.makeWrapper ];
-          buildInputs = commonBuildInputs ++ [ pkgs.libxkbcommon ];
+          buildInputs = commonBuildInputs;
 
           LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
 
@@ -463,17 +463,15 @@
           # Skip running the full lib test suite, this package only ships the OSD bin.
           doCheck = false;
 
-          # wgpu dlopens libvulkan / libwayland-client at runtime.
+          # Pure Rust Wayland client: no libraries to dlopen. It runs
+          # `fc-match` to find its font.
           postFixup = ''
             wrapProgram $out/bin/voxtype-osd-native \
-              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath (with pkgs; [
-                vulkan-loader
-                wayland
-              ])}"
+              --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.fontconfig ]}"
           '';
 
           meta = with pkgs.lib; {
-            description = "Native (Wayland + wgpu + egui) on-screen display frontend for voxtype";
+            description = "Lightweight software-rendered Wayland on-screen display frontend for voxtype";
             homepage = "https://voxtype.io";
             license = licenses.mit;
             maintainers = [];

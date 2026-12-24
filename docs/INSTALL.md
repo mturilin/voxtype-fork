@@ -337,7 +337,7 @@ sudo install -Dm755 target/release/voxtype /usr/local/bin/voxtype
 | `parakeet-cuda` | Parakeet on NVIDIA CUDA |
 | `moonshine`, `sensevoice`, `paraformer`, `dolphin`, `omnilingual`, `cohere` | Additional ONNX engines |
 | `osd-gtk4` | GTK4 on-screen visualizer |
-| `osd-native` | wgpu + egui on-screen visualizer |
+| `osd-native` | Lightweight software-rendered Wayland OSD with the Quickshell look (no GPU) |
 | `meetings-gtk4` | GTK4 meetings window (`voxtype-meetings-gtk4`) |
 
 Example: full ONNX engine set with MIGraphX:
